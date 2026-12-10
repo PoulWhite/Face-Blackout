@@ -10,8 +10,8 @@
 ---
 
 
-![Пример до](tony.jpg)
-![пример после](tony_out.jpg)
+![Пример](tony_example.jpg)
+
 
 
 
