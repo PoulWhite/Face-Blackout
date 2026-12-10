@@ -162,7 +162,7 @@ pip install --upgrade pip
 pip install opencv-python numpy
 
 # 4. Опционально: установите MediaPipe
-pip install "mediapipe>=0.10.0"
+pip install "mediapipe>=0.10.21"
 ```
 *(Если вы используете `uv`, окружение создаётся командой `uv venv --python 3.12`, а пакеты ставятся через `uv pip install ...`).*
 
@@ -180,7 +180,7 @@ pip install --upgrade pip
 pip install opencv-python numpy
 
 :: 4. Опционально: установите MediaPipe
-pip install "mediapipe>=0.10.0"
+pip install "mediapipe>=0.10.21"
 ```
 
 ### Установка ffmpeg (для сохранения звука в видео)
