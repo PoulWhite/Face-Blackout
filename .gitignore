@@ -1,5 +1,5 @@
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*.so
+# Игнорировать всё, кроме файлов самого проекта
+*
+!.gitignore
+!README.md
+!face_blackout.py

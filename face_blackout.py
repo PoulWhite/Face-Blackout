@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TypeAlias
@@ -25,6 +26,11 @@ HAAR_SCALE_FACTOR = 1.1  # Шаг масштабирования каскада 
 HAAR_MIN_NEIGHBORS = 5  # Порог подтверждения найденной области лица.
 HAAR_MIN_SIZE = (30, 30)  # Отсекаем слишком маленькие области.
 MP_MIN_CONFIDENCE = 0.5  # Минимальная уверенность MediaPipe.
+MP_FACE_MODEL_NAME = "blaze_face_short_range.tflite"  # Модель BlazeFace (ближний план).
+MP_FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/latest/" + MP_FACE_MODEL_NAME
+)
 DEFAULT_SMOOTH = 0.2  # Время сглаживания по умолчанию (в секундах).
 DEFAULT_EXCLUDE_THRESHOLD = 0.55  # Порог схожести лиц для --exclude (0..1).
 FACE_DESCRIPTOR_SIZE = (64, 64)  # Размер, к которому приводится лицо для сравнения.
@@ -67,6 +73,35 @@ class HaarBackend:
         return [(int(x), int(y), int(w), int(h)) for x, y, w, h in boxes]
 
 
+def _ensure_mp_model() -> Path:
+    """Возвращает путь к модели BlazeFace, скачивая её при первом запуске.
+
+    Модель ищется рядом со скриптом, затем в кэше пользователя. Если файла
+    нет, он скачивается в кэш.
+
+    Исключения:
+        RuntimeError: если модель не найдена и не удалось её скачать.
+    """
+    script_dir = Path(__file__).resolve().parent
+    cache_path = Path.home() / ".cache" / "face_blackout" / MP_FACE_MODEL_NAME
+    for candidate in (script_dir / MP_FACE_MODEL_NAME, cache_path):
+        if candidate.is_file():
+            return candidate
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = cache_path.with_name(cache_path.name + ".part")
+    try:
+        urllib.request.urlretrieve(MP_FACE_MODEL_URL, temp_path)
+        temp_path.replace(cache_path)
+    except OSError as exc:
+        temp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "Не удалось скачать модель MediaPipe. Скачайте её вручную: "
+            f"{MP_FACE_MODEL_URL} -> {cache_path}"
+        ) from exc
+    return cache_path
+
+
 class MediaPipeBackend:
     """Обёртка над MediaPipe Face Detection с явным освобождением ресурсов."""
 
@@ -78,22 +113,27 @@ class MediaPipeBackend:
         """
         try:
             import mediapipe as mp
+            from mediapipe.tasks.python import BaseOptions, vision
         except ImportError as exc:
             raise RuntimeError(
                 "Для --method mediapipe установите пакет: "
-                "python -m pip install mediapipe"
+                "python -m pip install -U mediapipe"
             ) from exc
 
         try:
-            self.detector = mp.solutions.face_detection.FaceDetection(
-                model_selection=0,
+            options = vision.FaceDetectorOptions(
+                base_options=BaseOptions(model_asset_path=str(_ensure_mp_model())),
+                running_mode=vision.RunningMode.IMAGE,
                 min_detection_confidence=MP_MIN_CONFIDENCE,
             )
-        except (AttributeError, RuntimeError) as exc:
+            self.detector = vision.FaceDetector.create_from_options(options)
+        except (AttributeError, RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Не удалось инициализировать MediaPipe: {exc}") from exc
 
+        self._mp = mp
+
     def find(self, frame: np.ndarray) -> list[FaceBox]:
-        """Ищет лица и переводит относительные координаты в пиксели.
+        """Ищет лица и переводит координаты в пиксели.
 
         Аргументы:
             frame: цветной кадр BGR.
@@ -103,15 +143,16 @@ class MediaPipeBackend:
         """
         height, width = frame.shape[:2]
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        result = self.detector.process(rgb)
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        result = self.detector.detect(image)
         faces: list[FaceBox] = []
 
         for detection in result.detections or []:
-            box = detection.location_data.relative_bounding_box
-            x1 = max(0, int(round(box.xmin * width)))
-            y1 = max(0, int(round(box.ymin * height)))
-            x2 = min(width, int(round((box.xmin + box.width) * width)))
-            y2 = min(height, int(round((box.ymin + box.height) * height)))
+            box = detection.bounding_box
+            x1 = max(0, int(box.origin_x))
+            y1 = max(0, int(box.origin_y))
+            x2 = min(width, int(box.origin_x + box.width))
+            y2 = min(height, int(box.origin_y + box.height))
             if x2 > x1 and y2 > y1:
                 faces.append((x1, y1, x2 - x1, y2 - y1))
         return faces

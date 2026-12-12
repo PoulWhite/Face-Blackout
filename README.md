@@ -174,7 +174,7 @@ pip install --upgrade pip
 pip install opencv-python numpy
 
 # 4. Опционально: установите MediaPipe
-pip install "mediapipe>=0.10.21"
+pip install "mediapipe>=0.10.30,<1"
 ```
 *(Если вы используете `uv`, окружение создаётся командой `uv venv --python 3.12`, а пакеты ставятся через `uv pip install ...`).*
 
@@ -192,8 +192,10 @@ pip install --upgrade pip
 pip install opencv-python numpy
 
 :: 4. Опционально: установите MediaPipe
-pip install "mediapipe>=0.10.21"
+pip install "mediapipe>=0.10.30,<1"
 ```
+
+> При первом запуске с `--method mediapipe` скрипт автоматически скачает модель BlazeFace в `~/.cache/face_blackout/` (нужен доступ в интернет).
 
 ### Установка ffmpeg (для сохранения звука в видео)
 * **Arch Linux:** `sudo pacman -S ffmpeg`
@@ -308,7 +310,7 @@ python --version
 ```bash
 python3.12 -m venv .venv
 ```
-После активации повторите установку `pip install "mediapipe>=0.10.0"`.
+После активации повторите установку `pip install "mediapipe>=0.10.30,<1"`.
 </details>
 
 <details>
