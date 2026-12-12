@@ -13,6 +13,7 @@
 
 
 ![Пример](tony_example.jpg)
+![Пример](test_out.jpg)
 
 
 
