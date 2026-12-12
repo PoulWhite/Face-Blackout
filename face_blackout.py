@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TypeAlias
 
@@ -25,6 +26,8 @@ HAAR_MIN_NEIGHBORS = 5  # Порог подтверждения найденно
 HAAR_MIN_SIZE = (30, 30)  # Отсекаем слишком маленькие области.
 MP_MIN_CONFIDENCE = 0.5  # Минимальная уверенность MediaPipe.
 DEFAULT_SMOOTH = 0.2  # Время сглаживания по умолчанию (в секундах).
+DEFAULT_EXCLUDE_THRESHOLD = 0.55  # Порог схожести лиц для --exclude (0..1).
+FACE_DESCRIPTOR_SIZE = (64, 64)  # Размер, к которому приводится лицо для сравнения.
 FaceBox: TypeAlias = tuple[int, int, int, int]
 
 # Единственное глобальное изменяемое состояние — выбранный при запуске детектор.
@@ -165,6 +168,147 @@ def find_faces(frame: np.ndarray) -> list[FaceBox]:
     if _DETECTOR is None:
         raise RuntimeError("Детектор не инициализирован")
     return _DETECTOR.find(frame)  # type: ignore[union-attr]
+
+
+def _face_descriptor(frame: np.ndarray, box: FaceBox) -> np.ndarray | None:
+    """Готовит описание лица для сравнения с эталоном.
+
+    Лицо переводится в оттенки серого, приводится к фиксированному размеру
+    и эквализуется по гистограмме, чтобы сравнение меньше зависело от
+    освещения, масштаба и разрешения исходного файла.
+
+    Аргументы:
+        frame: изображение BGR.
+        box: bbox лица в формате (x, y, ширина, высота).
+
+    Возвращает:
+        Массив float32 размера FACE_DESCRIPTOR_SIZE или None, если область
+        пуста после обрезки по границам кадра.
+    """
+    height, width = frame.shape[:2]
+    x, y, box_width, box_height = box
+    left = max(0, x)
+    top = max(0, y)
+    right = min(width, x + box_width)
+    bottom = min(height, y + box_height)
+    if right <= left or bottom <= top:
+        return None
+
+    crop = frame[top:bottom, left:right]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, FACE_DESCRIPTOR_SIZE, interpolation=cv2.INTER_AREA)
+    gray = cv2.equalizeHist(gray)
+    return gray.astype(np.float32)
+
+
+def _descriptor_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Считает нормированную корреляцию двух описаний лиц (диапазон -1..1)."""
+    a_centered = a - a.mean()
+    b_centered = b - b.mean()
+    denominator = float(np.linalg.norm(a_centered) * np.linalg.norm(b_centered))
+    if denominator == 0.0:
+        return 0.0
+    return float(np.sum(a_centered * b_centered) / denominator)
+
+
+class FaceMatcher:
+    """Пропускает лица, похожие на лица с указанных эталонных фото."""
+
+    def __init__(self, references: list[np.ndarray], threshold: float) -> None:
+        self.references = references
+        self.threshold = threshold
+
+    @classmethod
+    def from_files(
+        cls,
+        paths: Iterable[Path | str],
+        threshold: float,
+        quiet: bool = False,
+    ) -> FaceMatcher | None:
+        """Строит эталонные описания по фотографиям лиц.
+
+        Если на эталонном фото не удаётся найти лицо, используется всё
+        изображение целиком — это удобно для заранее обрезанных портретов.
+
+        Аргументы:
+            paths: пути к фотографиям людей, которых нужно оставить без цензуры.
+            threshold: минимальная схожесть (0..1) для исключения лица.
+            quiet: отключить информационные сообщения.
+
+        Возвращает:
+            Готовый FaceMatcher или None, если список путей пуст.
+
+        Исключения:
+            RuntimeError: если эталонное фото не читается или ни одного
+                описания лица получить не удалось.
+        """
+        paths = list(paths)
+        if not paths:
+            return None
+
+        references: list[np.ndarray] = []
+        for path in paths:
+            source = Path(path)
+            if not source.is_file():
+                raise RuntimeError(f"Фото лица не найдено: {source}")
+            frame = cv2.imread(str(source))
+            if frame is None:
+                raise RuntimeError(f"Не удалось прочитать фото лица: {source}")
+            boxes = find_faces(frame)
+            if not boxes:
+                if not quiet:
+                    print(
+                        "[WARN] На эталонном фото не найдено лиц, "
+                        f"используется всё изображение: {source}"
+                    )
+                boxes = [(0, 0, frame.shape[1], frame.shape[0])]
+            for box in boxes:
+                descriptor = _face_descriptor(frame, box)
+                if descriptor is not None:
+                    references.append(descriptor)
+
+        if not references:
+            raise RuntimeError("Не удалось подготовить ни одного эталонного лица")
+        return cls(references, threshold)
+
+    def matches(self, frame: np.ndarray, box: FaceBox) -> bool:
+        """Проверяет, похоже ли найденное лицо на одно из эталонных.
+
+        Сравнение выполняется также с зеркальной копией лица: детектор может
+        дать bbox с небольшим сдвигом, а зеркальная проверка повышает
+        устойчивость к таким отклонениям.
+        """
+        descriptor = _face_descriptor(frame, box)
+        if descriptor is None:
+            return False
+        flipped = cv2.flip(descriptor, 1)
+        for reference in self.references:
+            if _descriptor_similarity(descriptor, reference) >= self.threshold:
+                return True
+            if _descriptor_similarity(flipped, reference) >= self.threshold:
+                return True
+        return False
+
+
+def filter_faces(
+    frame: np.ndarray,
+    faces: list[FaceBox],
+    matcher: FaceMatcher | None,
+) -> tuple[list[FaceBox], int]:
+    """Убирает из списка лица, совпавшие с эталонными.
+
+    Аргументы:
+        frame: изображение BGR, на котором найдены лица.
+        faces: все найденные bbox.
+        matcher: сравнение с эталонами или None, если --exclude не задан.
+
+    Возвращает:
+        Пару (bbox, которые нужно закрасить, число исключённых лиц).
+    """
+    if matcher is None:
+        return faces, 0
+    kept = [box for box in faces if not matcher.matches(frame, box)]
+    return kept, len(faces) - len(kept)
 
 
 def blackout(
@@ -335,6 +479,7 @@ def process_image(
     square: bool = False,
     expand: float = 0.0,
     quiet: bool = False,
+    matcher: FaceMatcher | None = None,
 ) -> None:
     """Обрабатывает одно изображение и атомарно сохраняет результат.
 
@@ -344,6 +489,7 @@ def process_image(
         square: рисовать квадраты вместо bbox.
         expand: расширение bbox в процентах.
         quiet: отключить информационные сообщения.
+        matcher: лица, совпавшие с эталонными, не закрашиваются.
 
     Исключения:
         RuntimeError: если изображение нельзя прочитать или записать.
@@ -354,7 +500,7 @@ def process_image(
     if frame is None:
         raise RuntimeError(f"Не удалось прочитать изображение: {source}")
 
-    faces = find_faces(frame)
+    faces, excluded = filter_faces(frame, find_faces(frame), matcher)
     blackout(frame, faces, square=square, expand=expand)
     temporary = _temporary_path(destination, "partial")
 
@@ -367,6 +513,8 @@ def process_image(
 
     if not quiet:
         message = f"найдено {len(faces)} лиц" if faces else "лиц не найдено"
+        if excluded:
+            message += f", исключено {excluded}"
         print(f"[INFO] {message}: {destination}")
 
 
@@ -447,6 +595,7 @@ def process_video(
     expand: float = 0.0,
     smooth: float = 0.0,
     quiet: bool = False,
+    matcher: FaceMatcher | None = None,
 ) -> None:
     """Обрабатывает видео, периодически детектируя лица и копируя bbox между кадрами.
 
@@ -458,6 +607,7 @@ def process_video(
         expand: расширение bbox в процентах.
         smooth: время сглаживания bbox в секундах (0 отключает сглаживание).
         quiet: отключить информационные сообщения.
+        matcher: лица, совпавшие с эталонными, не закрашиваются.
 
     Исключения:
         RuntimeError: если видео не открывается или результат не записан.
@@ -473,6 +623,7 @@ def process_video(
     temporary = _temporary_path(destination, "partial")
     processed_frames = 0
     total_detections = 0
+    total_excluded = 0
     last_faces: list[FaceBox] = []
     smoother: FaceSmoother | None = None
 
@@ -514,8 +665,9 @@ def process_video(
             # При включённом --smooth вместо жёсткого перехода между
             # детекциями bbox плавно «догоняет» новую цель на каждом кадре.
             if processed_frames % every == 0:
-                detected = find_faces(frame)
-                total_detections += len(detected)
+                detected, excluded = filter_faces(frame, find_faces(frame), matcher)
+                total_detections += len(detected) + excluded
+                total_excluded += excluded
                 if smoother is not None:
                     smoother.set_target(detected)
                     last_faces = smoother.step()
@@ -549,13 +701,52 @@ def process_video(
         if not quiet:
             print(
                 f"[INFO] готово: {processed_frames} кадров; "
-                f"суммарно найдено лиц при детекциях: {total_detections}"
+                f"суммарно найдено лиц при детекциях: {total_detections}; "
+                f"исключено: {total_excluded}"
             )
     finally:
         capture.release()
         if writer is not None:
             writer.release()
         temporary.unlink(missing_ok=True)
+
+
+def _validate_options(every: int, expand: float, smooth: float) -> None:
+    """Проверяет общие для файла и директории параметры обработки.
+
+    Исключения:
+        ValueError: если хотя бы один параметр вне допустимого диапазона.
+    """
+    if every < 1:
+        raise ValueError("--every должен быть не меньше 1")
+    if expand < 0:
+        raise ValueError("--expand не может быть отрицательным")
+    if smooth < 0:
+        raise ValueError("--smooth не может быть отрицательным")
+
+
+def _validate_threshold(threshold: float) -> None:
+    """Проверяет, что порог схожести лиц лежит в диапазоне 0..1."""
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("--exclude-threshold должен быть в диапазоне от 0 до 1")
+
+
+def _process_one(
+    source: Path,
+    destination: Path,
+    every: int,
+    square: bool,
+    expand: float,
+    smooth: float,
+    quiet: bool,
+    matcher: FaceMatcher | None,
+) -> None:
+    """Обрабатывает один файл, выбирая обработчик по расширению."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.suffix.lower() in IMAGE_EXT:
+        process_image(source, destination, square, expand, quiet, matcher)
+    else:
+        process_video(source, destination, every, square, expand, smooth, quiet, matcher)
 
 
 def process(
@@ -567,6 +758,8 @@ def process(
     expand: float = 0.0,
     smooth: float = 0.0,
     quiet: bool = False,
+    excludes: Iterable[Path | str] = (),
+    exclude_threshold: float = DEFAULT_EXCLUDE_THRESHOLD,
 ) -> Path:
     """Проверяет вход, выбирает обработчик по расширению и запускает детектор.
 
@@ -579,6 +772,8 @@ def process(
         expand: расширение bbox в процентах.
         smooth: время сглаживания bbox в секундах (только для видео).
         quiet: отключить информационные сообщения.
+        excludes: фото лиц, которые нужно оставить без цензуры.
+        exclude_threshold: минимальная схожесть (0..1) для исключения лица.
 
     Возвращает:
         Путь к созданному файлу.
@@ -595,12 +790,8 @@ def process(
     extension = source.suffix.lower()
     if extension not in IMAGE_EXT and extension not in VIDEO_EXT:
         raise ValueError(f"Неизвестное расширение входного файла: {extension or '(нет)'}")
-    if every < 1:
-        raise ValueError("--every должен быть не меньше 1")
-    if expand < 0:
-        raise ValueError("--expand не может быть отрицательным")
-    if smooth < 0:
-        raise ValueError("--smooth не может быть отрицательным")
+    _validate_options(every, expand, smooth)
+    _validate_threshold(exclude_threshold)
 
     destination = (
         Path(output_path)
@@ -613,16 +804,122 @@ def process(
     destination.parent.mkdir(parents=True, exist_ok=True)
     initialize_detector(method)
     try:
-        if extension in IMAGE_EXT:
-            process_image(source, destination, square, expand, quiet)
-        else:
-            process_video(source, destination, every, square, expand, smooth, quiet)
+        # Эталоны для --exclude строятся тем же детектором, что выбран запуском.
+        matcher = FaceMatcher.from_files(excludes, exclude_threshold, quiet)
+        _process_one(source, destination, every, square, expand, smooth, quiet, matcher)
     finally:
         # Обработчики публикуют результат через os.replace только после успеха,
         # поэтому старый выходной файл не затрагивается при неудачной обработке.
         close_detector()
 
     return destination
+
+
+def process_directory(
+    input_dir: Path | str,
+    output_dir: Path | str | None = None,
+    method: str = "haar",
+    every: int = 1,
+    square: bool = False,
+    expand: float = 0.0,
+    smooth: float = 0.0,
+    quiet: bool = False,
+    excludes: Iterable[Path | str] = (),
+    exclude_threshold: float = DEFAULT_EXCLUDE_THRESHOLD,
+    recursive: bool = False,
+) -> tuple[list[Path], list[Path]]:
+    """Обрабатывает все изображения и видео в директории.
+
+    Структура подкаталогов сохраняется: ``вход/снимок.jpg`` попадёт в
+    ``выход/снимок.jpg``. Эталонные фото из ``--exclude`` и файлы, уже
+    лежащие в выходной директории, не обрабатываются повторно.
+
+    Аргументы:
+        input_dir: директория с исходными файлами.
+        output_dir: директория для результатов; по умолчанию
+            ``<input_dir>_out`` рядом с исходной.
+        method: backend детекции.
+        every: частота детекции для видео.
+        square: использовать квадратные области.
+        expand: расширение bbox в процентах.
+        smooth: время сглаживания bbox в секундах (только для видео).
+        quiet: отключить информационные сообщения.
+        excludes: фото лиц, которые нужно оставить без цензуры.
+        exclude_threshold: минимальная схожесть (0..1) для исключения лица.
+        recursive: обходить ли подкаталоги.
+
+    Возвращает:
+        Пару (успешно обработанные файлы, файлы с ошибками).
+
+    Исключения:
+        FileNotFoundError: если директория не существует.
+        ValueError: если выходная директория совпадает с входной или
+            параметры некорректны.
+    """
+    source_dir = Path(input_dir).resolve()
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Директория не найдена: {source_dir}")
+
+    _validate_options(every, expand, smooth)
+    _validate_threshold(exclude_threshold)
+
+    destination_dir = (
+        Path(output_dir).resolve()
+        if output_dir is not None
+        else source_dir.with_name(f"{source_dir.name}_out")
+    )
+    if destination_dir == source_dir:
+        raise ValueError("Выходная директория не должна совпадать с исходной")
+
+    excludes = list(excludes)
+    reference_paths = {Path(path).resolve() for path in excludes}
+    supported_extensions = IMAGE_EXT | VIDEO_EXT
+
+    iterator = source_dir.rglob("*") if recursive else source_dir.iterdir()
+    files = sorted(
+        path
+        for path in iterator
+        if path.is_file()
+        and path.suffix.lower() in supported_extensions
+        # Эталоны и уже готовые результаты повторно не трогаем.
+        and path.resolve() not in reference_paths
+        and not path.resolve().is_relative_to(destination_dir)
+    )
+
+    if not files:
+        if not quiet:
+            print(f"[WARN] В директории нет изображений или видео: {source_dir}")
+        return [], []
+
+    if not quiet:
+        print(f"[INFO] найдено файлов: {len(files)}; результат: {destination_dir}")
+
+    succeeded: list[Path] = []
+    failed: list[Path] = []
+    initialize_detector(method)
+    try:
+        matcher = FaceMatcher.from_files(excludes, exclude_threshold, quiet)
+        for index, source in enumerate(files, start=1):
+            destination = destination_dir / source.relative_to(source_dir)
+            if not quiet:
+                print(f"[INFO] ({index}/{len(files)}) {source}")
+            try:
+                _process_one(
+                    source, destination, every, square, expand, smooth, quiet, matcher
+                )
+            except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+                # Один битый файл не должен останавливать обработку остальных.
+                failed.append(source)
+                print(f"[ERROR] {source}: {exc}", file=sys.stderr)
+            else:
+                succeeded.append(destination)
+    finally:
+        close_detector()
+
+    if not quiet:
+        print(f"[INFO] готово: успешно {len(succeeded)}, с ошибками {len(failed)}")
+
+    return succeeded, failed
 
 
 def build_argparser() -> argparse.ArgumentParser:
@@ -634,8 +931,11 @@ def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Закрашивает лица на изображениях и видео чёрными областями."
     )
-    parser.add_argument("input", help="путь к входному фото или видео")
-    parser.add_argument("output", nargs="?", help="путь к результату (необязательно)")
+    parser.add_argument("input", help="путь к входному фото, видео или директории")
+    parser.add_argument(
+        "output", nargs="?",
+        help="путь к результату (для директории — выходная директория)",
+    )
     parser.add_argument(
         "--method", choices=("haar", "mediapipe"), default="haar",
         help="backend детекции лиц (по умолчанию: haar)",
@@ -662,6 +962,25 @@ def build_argparser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--exclude", action="append", default=[], metavar="FACE_PHOTO",
+        help=(
+            "фото лица, которое нужно оставить без цензуры; "
+            "можно указывать несколько раз"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-threshold", type=float, default=DEFAULT_EXCLUDE_THRESHOLD,
+        metavar="T",
+        help=(
+            "минимальная схожесть лица с эталоном для исключения, 0..1 "
+            f"(по умолчанию: {DEFAULT_EXCLUDE_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
+        "--recursive", action="store_true",
+        help="обрабатывать также подкаталоги, если на входе директория",
+    )
+    parser.add_argument(
         "--quiet", action="store_true", help="не выводить информационный прогресс"
     )
     return parser
@@ -677,16 +996,35 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        result = process(
-            args.input,
-            args.output,
-            method=args.method,
-            every=args.every,
-            square=args.square,
-            expand=args.expand,
-            smooth=args.smooth,
-            quiet=args.quiet,
-        )
+        common = {
+            "method": args.method,
+            "every": args.every,
+            "square": args.square,
+            "expand": args.expand,
+            "smooth": args.smooth,
+            "quiet": args.quiet,
+            "excludes": args.exclude,
+            "exclude_threshold": args.exclude_threshold,
+        }
+
+        if Path(args.input).is_dir():
+            succeeded, failed = process_directory(
+                args.input,
+                args.output,
+                recursive=args.recursive,
+                **common,
+            )
+            if failed:
+                print(
+                    f"[ERROR] не удалось обработать файлов: {len(failed)}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not args.quiet:
+                print(f"[INFO] обработано файлов: {len(succeeded)}")
+            return 0
+
+        result = process(args.input, args.output, **common)
         if not args.quiet:
             print(f"[INFO] результат сохранён: {result}")
         return 0
