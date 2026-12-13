@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Закрашивание найденных лиц на изображениях и видео."""
+"""Цензурирование найденных лиц на изображениях и видео."""
 
 from __future__ import annotations
 
@@ -32,6 +32,11 @@ MP_FACE_MODEL_URL = (
     "blaze_face_short_range/float16/latest/" + MP_FACE_MODEL_NAME
 )
 DEFAULT_SMOOTH = 0.2  # Время сглаживания по умолчанию (в секундах).
+DEFAULT_CENSOR = "black"  # Тип цензуры по умолчанию.
+CENSOR_MODES = ("black", "blur", "pixelate")  # Доступные типы цензуры.
+BLUR_KERNEL_RATIO = 0.4  # Размер ядра блюра относительно меньшей стороны лица.
+MAX_BLUR_KERNEL = 121  # Предел ядра, чтобы не замедлять обработку крупных лиц.
+PIXEL_BLOCK_RATIO = 0.1  # Размер «пикселя» относительно меньшей стороны лица.
 DEFAULT_EXCLUDE_THRESHOLD = 0.55  # Порог схожести лиц для --exclude (0..1).
 FACE_DESCRIPTOR_SIZE = (64, 64)  # Размер, к которому приводится лицо для сравнения.
 FaceBox: TypeAlias = tuple[int, int, int, int]
@@ -352,23 +357,52 @@ def filter_faces(
     return kept, len(faces) - len(kept)
 
 
-def blackout(
+def _blur_roi(roi: np.ndarray) -> np.ndarray:
+    """Возвращает размытую копию области лица."""
+    min_side = min(roi.shape[:2])
+    if min_side < 3:
+        return roi.copy()
+
+    # Ядро Гаусса должно быть нечётным и не больше самой области.
+    kernel = min(MAX_BLUR_KERNEL, max(3, int(min_side * BLUR_KERNEL_RATIO)))
+    if kernel % 2 == 0:
+        kernel -= 1
+    kernel = min(kernel, min_side if min_side % 2 else min_side - 1)
+    return cv2.GaussianBlur(roi, (kernel, kernel), 0)
+
+
+def _pixelate_roi(roi: np.ndarray) -> np.ndarray:
+    """Возвращает пикселизированную копию области лица."""
+    height, width = roi.shape[:2]
+    block = max(2, int(min(height, width) * PIXEL_BLOCK_RATIO))
+    small_width = max(1, width // block)
+    small_height = max(1, height // block)
+    small = cv2.resize(roi, (small_width, small_height), interpolation=cv2.INTER_AREA)
+    return cv2.resize(small, (width, height), interpolation=cv2.INTER_NEAREST)
+
+
+def apply_censor(
     frame: np.ndarray,
     faces: list[FaceBox],
     square: bool = False,
     expand: float = 0.0,
+    censor: str = DEFAULT_CENSOR,
 ) -> np.ndarray:
-    """Закрашивает области лиц чёрным цветом прямо в переданном кадре.
+    """Скрывает области лиц выбранным способом прямо в переданном кадре.
 
     Аргументы:
         frame: изображение BGR, изменяемое на месте.
         faces: bbox в формате (x, y, ширина, высота).
         square: если True, использовать квадрат вокруг центра bbox.
         expand: расширение в процентах с каждой стороны.
+        censor: 'black' (чёрная заливка), 'blur' (размытие) или
+            'pixelate' (пикселизация).
 
     Возвращает:
         Тот же массив frame после изменения.
     """
+    _validate_censor(censor)
+
     height, width = frame.shape[:2]
     expansion = max(0.0, expand) / 100.0
 
@@ -403,8 +437,15 @@ def blackout(
         right = max(0, min(width, int(right)))
         bottom = max(0, min(height, int(bottom)))
 
-        if right > left and bottom > top:
+        if right <= left or bottom <= top:
+            continue
+
+        if censor == "black":
             cv2.rectangle(frame, (left, top), (right - 1, bottom - 1), (0, 0, 0), -1)
+        elif censor == "blur":
+            frame[top:bottom, left:right] = _blur_roi(frame[top:bottom, left:right])
+        else:  # pixelate
+            frame[top:bottom, left:right] = _pixelate_roi(frame[top:bottom, left:right])
 
     return frame
 
@@ -521,6 +562,7 @@ def process_image(
     expand: float = 0.0,
     quiet: bool = False,
     matcher: FaceMatcher | None = None,
+    censor: str = DEFAULT_CENSOR,
 ) -> None:
     """Обрабатывает одно изображение и атомарно сохраняет результат.
 
@@ -531,6 +573,7 @@ def process_image(
         expand: расширение bbox в процентах.
         quiet: отключить информационные сообщения.
         matcher: лица, совпавшие с эталонными, не закрашиваются.
+        censor: тип цензуры ('black', 'blur' или 'pixelate').
 
     Исключения:
         RuntimeError: если изображение нельзя прочитать или записать.
@@ -542,7 +585,7 @@ def process_image(
         raise RuntimeError(f"Не удалось прочитать изображение: {source}")
 
     faces, excluded = filter_faces(frame, find_faces(frame), matcher)
-    blackout(frame, faces, square=square, expand=expand)
+    apply_censor(frame, faces, square=square, expand=expand, censor=censor)
     temporary = _temporary_path(destination, "partial")
 
     try:
@@ -637,6 +680,7 @@ def process_video(
     smooth: float = 0.0,
     quiet: bool = False,
     matcher: FaceMatcher | None = None,
+    censor: str = DEFAULT_CENSOR,
 ) -> None:
     """Обрабатывает видео, периодически детектируя лица и копируя bbox между кадрами.
 
@@ -649,6 +693,7 @@ def process_video(
         smooth: время сглаживания bbox в секундах (0 отключает сглаживание).
         quiet: отключить информационные сообщения.
         matcher: лица, совпавшие с эталонными, не закрашиваются.
+        censor: тип цензуры ('black', 'blur' или 'pixelate').
 
     Исключения:
         RuntimeError: если видео не открывается или результат не записан.
@@ -717,7 +762,7 @@ def process_video(
             elif smoother is not None:
                 last_faces = smoother.step()
 
-            blackout(frame, last_faces, square=square, expand=expand)
+            apply_censor(frame, last_faces, square=square, expand=expand, censor=censor)
             writer.write(frame)
             processed_frames += 1
 
@@ -772,6 +817,15 @@ def _validate_threshold(threshold: float) -> None:
         raise ValueError("--exclude-threshold должен быть в диапазоне от 0 до 1")
 
 
+def _validate_censor(censor: str) -> None:
+    """Проверяет, что выбран поддерживаемый тип цензуры."""
+    if censor not in CENSOR_MODES:
+        raise ValueError(
+            f"Неизвестный тип цензуры: {censor} "
+            f"(допустимо: {', '.join(CENSOR_MODES)})"
+        )
+
+
 def _process_one(
     source: Path,
     destination: Path,
@@ -781,13 +835,16 @@ def _process_one(
     smooth: float,
     quiet: bool,
     matcher: FaceMatcher | None,
+    censor: str = DEFAULT_CENSOR,
 ) -> None:
     """Обрабатывает один файл, выбирая обработчик по расширению."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if source.suffix.lower() in IMAGE_EXT:
-        process_image(source, destination, square, expand, quiet, matcher)
+        process_image(source, destination, square, expand, quiet, matcher, censor)
     else:
-        process_video(source, destination, every, square, expand, smooth, quiet, matcher)
+        process_video(
+            source, destination, every, square, expand, smooth, quiet, matcher, censor
+        )
 
 
 def process(
@@ -801,6 +858,7 @@ def process(
     quiet: bool = False,
     excludes: Iterable[Path | str] = (),
     exclude_threshold: float = DEFAULT_EXCLUDE_THRESHOLD,
+    censor: str = DEFAULT_CENSOR,
 ) -> Path:
     """Проверяет вход, выбирает обработчик по расширению и запускает детектор.
 
@@ -815,6 +873,7 @@ def process(
         quiet: отключить информационные сообщения.
         excludes: фото лиц, которые нужно оставить без цензуры.
         exclude_threshold: минимальная схожесть (0..1) для исключения лица.
+        censor: тип цензуры ('black', 'blur' или 'pixelate').
 
     Возвращает:
         Путь к созданному файлу.
@@ -833,6 +892,7 @@ def process(
         raise ValueError(f"Неизвестное расширение входного файла: {extension or '(нет)'}")
     _validate_options(every, expand, smooth)
     _validate_threshold(exclude_threshold)
+    _validate_censor(censor)
 
     destination = (
         Path(output_path)
@@ -847,7 +907,9 @@ def process(
     try:
         # Эталоны для --exclude строятся тем же детектором, что выбран запуском.
         matcher = FaceMatcher.from_files(excludes, exclude_threshold, quiet)
-        _process_one(source, destination, every, square, expand, smooth, quiet, matcher)
+        _process_one(
+            source, destination, every, square, expand, smooth, quiet, matcher, censor
+        )
     finally:
         # Обработчики публикуют результат через os.replace только после успеха,
         # поэтому старый выходной файл не затрагивается при неудачной обработке.
@@ -868,6 +930,7 @@ def process_directory(
     excludes: Iterable[Path | str] = (),
     exclude_threshold: float = DEFAULT_EXCLUDE_THRESHOLD,
     recursive: bool = False,
+    censor: str = DEFAULT_CENSOR,
 ) -> tuple[list[Path], list[Path]]:
     """Обрабатывает все изображения и видео в директории.
 
@@ -888,6 +951,7 @@ def process_directory(
         excludes: фото лиц, которые нужно оставить без цензуры.
         exclude_threshold: минимальная схожесть (0..1) для исключения лица.
         recursive: обходить ли подкаталоги.
+        censor: тип цензуры ('black', 'blur' или 'pixelate').
 
     Возвращает:
         Пару (успешно обработанные файлы, файлы с ошибками).
@@ -903,6 +967,7 @@ def process_directory(
 
     _validate_options(every, expand, smooth)
     _validate_threshold(exclude_threshold)
+    _validate_censor(censor)
 
     destination_dir = (
         Path(output_dir).resolve()
@@ -946,7 +1011,15 @@ def process_directory(
                 print(f"[INFO] ({index}/{len(files)}) {source}")
             try:
                 _process_one(
-                    source, destination, every, square, expand, smooth, quiet, matcher
+                    source,
+                    destination,
+                    every,
+                    square,
+                    expand,
+                    smooth,
+                    quiet,
+                    matcher,
+                    censor,
                 )
             except (OSError, ValueError, RuntimeError, cv2.error) as exc:
                 # Один битый файл не должен останавливать обработку остальных.
@@ -970,7 +1043,10 @@ def build_argparser() -> argparse.ArgumentParser:
         Настроенный ArgumentParser.
     """
     parser = argparse.ArgumentParser(
-        description="Закрашивает лица на изображениях и видео чёрными областями."
+        description=(
+            "Скрывает лица на изображениях и видео: "
+            "чёрная заливка, размытие или пикселизация."
+        )
     )
     parser.add_argument("input", help="путь к входному фото, видео или директории")
     parser.add_argument(
@@ -982,12 +1058,19 @@ def build_argparser() -> argparse.ArgumentParser:
         help="backend детекции лиц (по умолчанию: haar)",
     )
     parser.add_argument(
+        "--censor", choices=CENSOR_MODES, default=DEFAULT_CENSOR,
+        help=(
+            "тип цензуры: black — чёрная заливка, blur — размытие, "
+            "pixelate — пикселизация (по умолчанию: black)"
+        ),
+    )
+    parser.add_argument(
         "--every", type=int, default=1,
         help="детектировать лица раз в N кадров (только видео; по умолчанию: 1)",
     )
     parser.add_argument(
         "--square", action="store_true",
-        help="закрашивать квадрат вокруг лица вместо bbox",
+        help="использовать квадратную область цензуры вокруг лица вместо bbox",
     )
     parser.add_argument(
         "--expand", type=float, default=0.0,
@@ -1046,6 +1129,7 @@ def main() -> int:
             "quiet": args.quiet,
             "excludes": args.exclude,
             "exclude_threshold": args.exclude_threshold,
+            "censor": args.censor,
         }
 
         if Path(args.input).is_dir():
